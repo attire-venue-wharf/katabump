@@ -8,17 +8,14 @@ import requests
 from seleniumbase import SB
 
 # 从环境变量获取账号密码和 TG 配置
-EMAIL        = os.environ.get("KATABUMP_EMAIL") or ""    # 登录邮箱(单账号模式)
-PASSWORD     = os.environ.get("KATABUMP_PASSWORD") or "" # 账号密码(单账号模式)
+EMAIL        = os.environ.get("KATABUMP_EMAIL") or ""    # 登录邮箱
+PASSWORD     = os.environ.get("KATABUMP_PASSWORD") or "" # 账号密码
 TG_CHAT_ID   = os.environ.get("TG_CHAT_ID") or ""        # tg通知 chat id(可选)
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""      # tg通知bot token(可选)
-USERS_JSON   = os.environ.get("USERS_JSON") or ""        # 多账号 JSON(可选)
+
+USERS_JSON = os.environ.get("USERS_JSON") or ""  # 保留现有多账号配置
 
 BASE_URL = "https://dashboard.katabump.com"  # 网站链接
-
-# 当前正在处理的账号(用于 TG 通知脱敏显示)
-CURRENT_EMAIL = EMAIL
-
 
 def load_accounts():
     """加载账号列表: 优先 USERS_JSON 多账号, 否则回退单账号环境变量。
@@ -57,14 +54,14 @@ def send_tg_message(status_icon, status_text, time_left=""):
     current_time_str = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
 
     # 邮箱脱敏：保留用户名前2位和后2位，中间用****代替
-    if '@' in CURRENT_EMAIL:
-        name, domain = CURRENT_EMAIL.split('@', 1)
+    if '@' in EMAIL:
+        name, domain = EMAIL.split('@', 1)
         if len(name) > 4:
             masked_email = f"{name[:2]}****{name[-2:]}@{domain}"
         else:
             masked_email = f"{name}@{domain}"
     else:
-        masked_email = CURRENT_EMAIL[:2] + '****'
+        masked_email = EMAIL[:2] + '****'
 
     text = (
         f"🇫🇷 katabump 续期通知\n\n"
@@ -224,19 +221,61 @@ def _activate_window():
     except Exception:
         pass
 
-# def _xdotool_click(x: int, y: int):
-#     _activate_window()
-#     try:
-#         subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3, stderr=subprocess.DEVNULL)
-#         time.sleep(0.15)
-#         subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
-#     except Exception:
-#         os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
+def _xdotool_click(x: int, y: int):
+    try:
+        import pyautogui
+        pyautogui.moveTo(x, y, duration=0.25)
+        time.sleep(0.15)
+        pyautogui.click()
+        return
+    except Exception as e:
+        print(f"⚠️ pyautogui 点击失败({e})，改用 xdotool")
+    _activate_window()
+    try:
+        subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3, stderr=subprocess.DEVNULL)
+        time.sleep(0.15)
+        subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+    except Exception:
+        os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
+
+# Turnstile 是 data-size="flexible"，宽度随容器变，uc_gui_click_captcha
+# 按标准 300px 布局算坐标会点偏。直接量 widget 实际位置，点左侧复选框。
+_WIDGET_RECT_JS = """
+(function(){
+    var w = document.querySelector('.cf-turnstile');
+    if (!w) return null;
+    w.scrollIntoView({block:'center'});
+    var r = w.getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    return {x: r.x, y: r.y, w: r.width, h: r.height,
+            sx: window.screenX || 0, sy: window.screenY || 0,
+            oh: window.outerHeight, ih: window.innerHeight};
+})()
+"""
+
+def _click_turnstile_checkbox(sb) -> bool:
+    rect = sb.execute_script(_WIDGET_RECT_JS)
+    if not rect:
+        print("⚠️ 未量到 Turnstile widget 位置")
+        return False
+    time.sleep(0.5)
+    rect = sb.execute_script(_WIDGET_RECT_JS) or rect
+    bar = rect["oh"] - rect["ih"]
+    cx = int(rect["x"] + 30 + rect["sx"])
+    cy = int(rect["y"] + rect["h"] / 2 + rect["sy"] + bar)
+    print(f"📍 widget {rect['w']:.0f}x{rect['h']:.0f} @({rect['x']:.0f},{rect['y']:.0f})，物理点击复选框 ({cx},{cy})")
+    _xdotool_click(cx, cy)
+    return True
 
 #  人机验证处理（使用 SeleniumBase 内置 uc_gui_click_captcha）
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
-    time.sleep(2)
+    # 先多等一会儿：干净节点经常静默通过，不用点
+    for _ in range(10):
+        if sb.execute_script(_SOLVED_JS):
+            print("✅ 已静默通过")
+            return True
+        time.sleep(1)
 
     # 检查是否已静默通过
     if sb.execute_script(_SOLVED_JS):
@@ -256,11 +295,17 @@ def handle_turnstile(sb) -> bool:
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
 
-        print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
+        # 三种点击方式轮换：按 widget 实际位置物理点复选框（flexible 宽度
+        # 下最准）、uc_gui_click_captcha 自动识别、uc_gui_click_cf 专点复选框
+        method = ["rect", "uc_gui_click_captcha", "uc_gui_click_cf"][attempt % 3]
+        print(f"🖱️ 第 {attempt + 1} 次点击方式: {method}...")
         try:
-            sb.uc_gui_click_captcha()
+            if method == "rect":
+                _click_turnstile_checkbox(sb)
+            else:
+                getattr(sb, method)()
         except Exception as e:
-            print(f"⚠️ uc_gui_click_captcha 调用异常: {e}")
+            print(f"⚠️ {method} 调用异常: {e}")
 
         # 等待验证结果（最多 8 秒）
         for _ in range(16):
@@ -275,9 +320,7 @@ def handle_turnstile(sb) -> bool:
     return False
 
 #  账户登录
-def login(sb, email=None, password=None) -> bool:
-    email = email or EMAIL
-    password = password or PASSWORD
+def login(sb) -> bool:
     print(f"🌐 打开登录页面: {BASE_URL}/auth/login")
     sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=8)
     time.sleep(8)
@@ -321,11 +364,11 @@ def login(sb, email=None, password=None) -> bool:
         pass
 
     print(f"📧 填写邮箱...")
-    js_fill_input(sb, 'input[type="email"]', email)
+    js_fill_input(sb, 'input[type="email"]', EMAIL)
     time.sleep(1)
     
     print("🔑 填写密码...")
-    js_fill_input(sb, 'input[type="password"]', password)
+    js_fill_input(sb, 'input[type="password"]', PASSWORD)
     time.sleep(3)
 
     # 等待 Turnstile 验证框出现（最多 10 秒）
@@ -386,8 +429,8 @@ def _goto_server_detail(sb) -> bool:
     # 检查页面顶部是否已有"还无法续期"全局提示
     alert_text = _read_alert(sb)
     if alert_text and "can't renew" in alert_text.lower():
-        # 每天监测,未到续期窗口是常态;仅打印不推送 TG,避免每天刷屏
-        print(f"ℹ️  未到续期时间,页面顶部提示: {alert_text}")
+        print(f"ℹ️  页面顶部提示: {alert_text}")
+        send_tg_message("ℹ️", "⚠️ 未到续期时间", alert_text)
         return False
 
     # 多种选择器尝试查找 See 链接
@@ -609,27 +652,37 @@ def _check_renew_result(sb):
         print(f"📩 页面提示: {alert_text}")
         low = alert_text.lower()
         if "can't renew" in low or "unable" in low:
-            # 未到续期窗口:每天监测会频繁命中,仅打印不推送 TG,避免刷屏
-            print("ℹ️ 未到续期时间,跳过 TG 推送")
+            send_tg_message("⏳", "未到续期时间", alert_text)
         elif any(kw in low for kw in ( "renewed", "success", "extended")):
             send_tg_message("✅", "续期成功", alert_text)
         else:
             send_tg_message("ℹ️", "续期操作已执行", alert_text)
     else:
-        print("ℹ️ 未检测到明确的提示框，可能续期操作未生效")
-        send_tg_message("ℹ️", "续期操作已执行", "未检测到明确提示")
+        global RENEW_FAILED
+        RENEW_FAILED = True
+        print("❌ 未检测到明确的提示框，续期可能未生效（模态框验证未过？）")
+        sb.save_screenshot("renew_no_alert.png")
+        send_tg_message("❌", "续期无明确结果提示，可能未生效", "未检测到明确提示")
 
+
+RENEW_FAILED = False
 
 def renew_server(sb):
     """登录成功后调用：自动进入详情页 -> Renew -> ALTCHA -> 提交"""
+    global RENEW_FAILED
     print("\n" + "#" * 25)
     print("  开始自动续期流程")
     print("#" * 25)
 
     if not _goto_server_detail(sb):
+        # 没找到服务器/See 链接：可能已到期被删，绝不能静默报成功
+        RENEW_FAILED = True
+        send_tg_message("❌", "未找到服务器，续期未执行（可能已到期删除）", "")
         return
 
     if not _open_renew_modal(sb):
+        RENEW_FAILED = True
+        send_tg_message("❌", "Renew 按钮/模态框未找到，续期未执行", "")
         return
 
     # altcha_ok = _solve_altcha(sb)
@@ -640,23 +693,54 @@ def renew_server(sb):
     _check_renew_result(sb)
 
 
+def resolve_browser_proxy(environ=None):
+    """HTTP_PROXY 优先；配置了 NODE_LINK 时禁止初始化失败后静默直连。"""
+    env = os.environ if environ is None else environ
+    http_proxy = (env.get("HTTP_PROXY", "").strip()
+                  or env.get("http_proxy", "").strip())
+    node_link = env.get("NODE_LINK", "").strip()
+    legacy_proxy = env.get("PROXY_URL", "").strip()
+    if not http_proxy and not node_link and legacy_proxy:
+        if legacy_proxy.lower().startswith(("http://", "https://")):
+            http_proxy = legacy_proxy
+        else:
+            node_link = legacy_proxy
+    proxy_server = env.get("PROXY_SERVER", "").strip()
+    is_proxy = env.get("IS_PROXY", "false").strip().lower() == "true"
+
+    if http_proxy:
+        return http_proxy
+    if proxy_server:
+        return proxy_server
+    if is_proxy:
+        return "http://127.0.0.1:1081"
+    if node_link:
+        raise RuntimeError(
+            "已配置代理节点，但 sing-box 未成功启用。"
+            "请检查工作流的“设置代理”步骤；停止运行，避免使用直连。"
+        )
+    return None
+
+
 #  脚本执行入口 (可选代理)
 def main():
+    global EMAIL, PASSWORD
     print("#" * 25)
     print("   katabump 自动登录续期")
     print("#" * 25)
 
-    # 过盾代理配置: HTTP_PROXY(兼容旧版 secret) > PROXY_SERVER(本地) > sing-box 默认
-    IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
-    http_proxy = (os.environ.get("HTTP_PROXY", "").strip()
-                  or os.environ.get("http_proxy", "").strip())
-    proxy_str = (os.environ.get("PROXY_SERVER", "").strip()
-                 or http_proxy
-                 or "http://127.0.0.1:1081")
+    try:
+        proxy_str = resolve_browser_proxy()
+    except RuntimeError as e:
+        print(f"❌ {e}")
+        raise SystemExit(1)
     sb_kwargs = {"uc": True, "headless": False}
 
-    if IS_PROXY or http_proxy:
-        print(f"🔗 挂载代理: {proxy_str}")
+    if proxy_str:
+        # 代理地址可能包含账号密码，日志中隐藏认证信息。
+        proxy_for_log = ("***@" + proxy_str.rsplit("@", 1)[1]
+                         if "@" in proxy_str else proxy_str)
+        print(f"🔗 挂载代理: {proxy_for_log}")
         sb_kwargs["proxy"] = proxy_str
     else:
         print("🌐 未使用代理，直连访问")
@@ -664,12 +748,13 @@ def main():
     accounts = load_accounts()
     if not accounts:
         print("❌ 未配置任何账号: 请设置 USERS_JSON 或 KATABUMP_EMAIL/KATABUMP_PASSWORD")
-        return
+        raise SystemExit(1)
 
     print(f"📋 共 {len(accounts)} 个账号待续期")
+    login_failed = False
     for idx, acct in enumerate(accounts, 1):
-        global CURRENT_EMAIL
-        CURRENT_EMAIL = acct["email"]
+        EMAIL = acct["email"]
+        PASSWORD = acct["password"]
         print("\n" + "=" * 30)
         print(f"📧 账号 {idx}/{len(accounts)}: {acct['email']}")
         print("=" * 30)
@@ -681,11 +766,15 @@ def main():
             except Exception:
                 pass
 
-            if login(sb, acct["email"], acct["password"]):
+            if login(sb):
                 renew_server(sb)   # 登录成功后自动续期
             else:
+                login_failed = True
                 print(f"\n❌ 账号 {acct['email']} 登录失败，终止后续续期操作。")
                 send_tg_message("❌", "登录失败", "未知")
+
+    if login_failed or RENEW_FAILED:
+        raise SystemExit(1)
 
 if __name__ == "__main__":
     main()
