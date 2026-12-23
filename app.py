@@ -128,6 +128,7 @@ _WININFO_JS = """
     return {
         sx: window.screenX || 0,
         sy: window.screenY || 0,
+        ow: window.outerWidth,
         oh: window.outerHeight,
         ih: window.innerHeight
     };
@@ -272,14 +273,57 @@ def _screen_shot(name):
     except Exception as e:
         print(f"⚠️ 全屏截图失败({e})")
 
+def _ensure_connected(sb, where=""):
+    """上一轮物理点击（本脚本的 disconnect 或 uc_gui_click_* 内部断开）
+    可能没把 chromedriver 接回来：execute_script 走 CDP 还能跑，但
+    get_window_rect 等 WebDriver 调用会打到已死的旧端口报
+    Connection refused（2026-12-23 实测 rect 调用异常）。
+    用之前先确认连接，断了就 reconnect。"""
+    try:
+        connected = sb.is_connected()
+    except Exception:
+        connected = True  # 老版本没有 is_connected 就不瞎折腾
+    if connected:
+        return True
+    print(f"🔌 chromedriver 已断开（{where}），先 reconnect...")
+    try:
+        sb.reconnect(1)
+    except Exception as e:
+        print(f"⚠️ reconnect 异常: {e}")
+        return False
+    try:
+        return bool(sb.is_connected())
+    except Exception:
+        return True
+
+def _window_rect(sb):
+    """量窗口位置：先确保连接；get_window_rect 仍失败就重连重试一次；
+    还不行用页面内 JS 坐标兜底（screenX/screenY/outerHeight 与
+    WebDriver 的 x/y/height 等价，底边锚定公式照样成立），
+    绝不让量窗口这一步抛错跳过整次点击。"""
+    _ensure_connected(sb, "量窗口前")
+    try:
+        return sb.driver.get_window_rect()
+    except Exception as e:
+        print(f"⚠️ get_window_rect 失败({e})，reconnect 后重试")
+    try:
+        sb.reconnect(1)
+        return sb.driver.get_window_rect()
+    except Exception as e:
+        print(f"⚠️ get_window_rect 重试仍失败({e})，改用 JS 窗口坐标兜底")
+    wi = sb.execute_script(_WININFO_JS) or {}
+    return {"x": wi.get("sx", 0), "y": wi.get("sy", 0),
+            "width": wi.get("ow", 1920), "height": wi.get("oh", 1080)}
+
 def _click_turnstile_checkbox(sb, attempt=0) -> bool:
+    _ensure_connected(sb, "rect 点击前")
     rect = sb.execute_script(_WIDGET_RECT_JS)
     if not rect:
         print("⚠️ 未量到 Turnstile widget 位置")
         return False
     time.sleep(0.8)
     rect = sb.execute_script(_WIDGET_RECT_JS) or rect
-    win = sb.driver.get_window_rect()
+    win = _window_rect(sb)
     # 复选框中心约在 widget 左边缘 +20px、纵向居中（截图实测）
     cx = int(win["x"] + rect["x"] + 20)
     cy = int(win["y"] + win["height"] - rect["ih"] + rect["y"] + rect["h"] / 2)
@@ -314,6 +358,7 @@ def _click_turnstile_checkbox(sb, attempt=0) -> bool:
                 sb.reconnect(2)
             except Exception as e:
                 print(f"⚠️ reconnect 异常: {e}")
+            _ensure_connected(sb, "rect 点击后")
     return True
 
 #  人机验证处理（使用 SeleniumBase 内置 uc_gui_click_captcha）
@@ -338,6 +383,7 @@ def handle_turnstile(sb) -> bool:
     # 使用 SeleniumBase 内置 uc_gui_click_captcha 处理 Turnstile
     # 该方法自动完成：检测验证码类型 → 定位 iframe → 计算坐标 → PyAutoGUI 平滑点击
     for attempt in range(6):
+        _ensure_connected(sb, f"第 {attempt + 1} 次尝试前")
         if sb.execute_script(_SOLVED_JS):
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
@@ -353,11 +399,20 @@ def handle_turnstile(sb) -> bool:
                 getattr(sb, method)()
         except Exception as e:
             print(f"⚠️ {method} 调用异常: {e}")
+        # uc_gui_click_* 内部会断开 chromedriver，可能没接回来；
+        # 等结果前先确认连接，免得后面全打到死端口上。
+        _ensure_connected(sb, f"{method} 后")
 
         # 等待验证结果（最多 15 秒，机房 IP 验证慢）
         for _ in range(30):
             time.sleep(0.5)
-            if sb.execute_script(_SOLVED_JS):
+            try:
+                solved = sb.execute_script(_SOLVED_JS)
+            except Exception as e:
+                print(f"⚠️ 查验证结果异常({e})，reconnect 后继续等")
+                _ensure_connected(sb, "查验证结果时")
+                continue
+            if solved:
                 print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
                 return True
 
