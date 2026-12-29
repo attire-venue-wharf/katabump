@@ -2,99 +2,120 @@ name: Katabump Auto Renew
 
 on:
   schedule:
-  # 每天监测一次 UTC 02:00 (北京时间 10:00)。每天都跑,到期即续,避免错过续期窗口。
-  - cron: '0 2 * * *'
-  workflow_dispatch: # 允许手动触发
+    # 每天 UTC 02:00（北京时间 10:00）跑一次，到期即续，避免错过续期窗口
+    - cron: '0 2 * * *'
+  workflow_dispatch:
 
 jobs:
   Renew-Katabump:
-    runs-on: ubuntu-latest
+    # 关键修复：改回 eooce 上游的 windows-latest。
+    # app.py 用 SeleniumBase 的 uc_gui_click_captcha() 点 Turnstile，
+    # 它靠 PyAutoGUI 做真实桌面点击；ubuntu + xvfb 没有真实桌面会话，
+    # 且旧工作流没装 pyautogui，点击必然失败（Turnstile 6 次全挂）。
+    runs-on: windows-latest
+    timeout-minutes: 30
     permissions:
-      actions: write  
-      contents: read
-    
+      actions: write
+      contents: write
+
     steps:
-    - uses: actions/checkout@v6
-    - name: ⚙ 设置 Python
-      uses: actions/setup-python@v6
-      with:
-        python-version: '3.12'
+      - uses: actions/checkout@v6
 
-    - name: 🛠️ 安装系统依赖和python依赖
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
-        pip install seleniumbase==4.60.4 requests pyautogui
-        seleniumbase install chromedriver
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
 
-    - name: ⚙ 设置代理 (sing-box)
-      env:
-        NODE_LINK: ${{ secrets.NODE_LINK }}
-        HTTP_PROXY: ${{ secrets.HTTP_PROXY }}
-        PROXY_URL: ${{ secrets.PROXY_URL }}
-      run: |
-        set -euo pipefail
-        if [[ -z "${HTTP_PROXY//[[:space:]]/}" && -z "${NODE_LINK//[[:space:]]/}" && -n "${PROXY_URL//[[:space:]]/}" ]]; then
-          case "${PROXY_URL,,}" in
-            http://*|https://*)
-              HTTP_PROXY="$PROXY_URL"
-              echo "兼容 PROXY_URL：按 HTTP(S) 代理处理。"
-              ;;
-            *)
-              export NODE_LINK="$PROXY_URL"
-              echo "兼容 PROXY_URL：按代理节点分享链接处理。"
-              ;;
-          esac
-        fi
-        if [[ -n "${HTTP_PROXY//[[:space:]]/}" ]]; then
-          printf 'HTTP_PROXY=%s\n' "$HTTP_PROXY" >> "$GITHUB_ENV"
-          echo "已配置 HTTP_PROXY，使用该代理，跳过 sing-box。"
-          exit 0
-        fi
-        if [[ -z "${NODE_LINK//[[:space:]]/}" ]]; then
-          echo "未配置 NODE_LINK 或 HTTP_PROXY，使用直连。"
-          exit 0
-        fi
-        printf 'NODE_LINK=%s\n' "$NODE_LINK" >> "$GITHUB_ENV"
-        proxy_script="${RUNNER_TEMP}/katabump-setup-proxy.sh"
-        curl --fail --show-error --location --retry 3 \
-          --connect-timeout 10 --max-time 60 \
-          https://main.ssss.nyc.mn/setup_proxy.sh --output "$proxy_script"
-        test -s "$proxy_script"
-        bash "$proxy_script"
+      - name: Install Python dependencies
+        shell: pwsh
+        run: |
+          pip install seleniumbase requests pyautogui
+          seleniumbase install chromedriver
 
-    - name: 🚀 运行续期脚本
-      env:
-        KATABUMP_EMAIL: ${{ secrets.KATABUMP_EMAIL }}
-        KATABUMP_PASSWORD: ${{ secrets.KATABUMP_PASSWORD }}
-        USERS_JSON: ${{ secrets.USERS_JSON }}
-        PROXY_URL: ${{ secrets.PROXY_URL }}
-        TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-        TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-      run: |
-        xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
-          python3 app.py
+      - name: Set up proxy (sing-box, in-repo script)
+        shell: pwsh
+        env:
+          NODE_LINK: ${{ secrets.NODE_LINK }}
+          HTTP_PROXY: ${{ secrets.HTTP_PROXY }}
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+        run: |
+          # 兼容已有 PROXY_URL：http(s) 地址直用，其余按节点分享链接处理
+          if ([string]::IsNullOrWhiteSpace($env:HTTP_PROXY) -and
+              [string]::IsNullOrWhiteSpace($env:NODE_LINK) -and
+              -not [string]::IsNullOrWhiteSpace($env:PROXY_URL)) {
+            if ($env:PROXY_URL -match '^(?i)https?://') {
+              $env:HTTP_PROXY = $env:PROXY_URL
+              Write-Host "PROXY_URL treated as HTTP(S) proxy."
+            } else {
+              $env:NODE_LINK = $env:PROXY_URL
+              Write-Host "PROXY_URL treated as node share link."
+            }
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:HTTP_PROXY)) {
+            # app.py 的 resolve_browser_proxy() 优先读 HTTP_PROXY
+            "HTTP_PROXY=$($env:HTTP_PROXY)" |
+              Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "HTTP_PROXY configured; skipping sing-box."
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:NODE_LINK)) {
+            Write-Host "No NODE_LINK / HTTP_PROXY; direct connection."
+            exit 0
+          }
+          # 不再从第三方域名下载 setup_proxy.sh，改用仓库内脚本；
+          # 配了节点却起不来代理时直接失败，绝不静默直连。
+          pwsh -NoProfile -ExecutionPolicy Bypass -File ./setup_proxy.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    - name: 📸 失败时上传诊断截图
-      if: failure()
-      uses: actions/upload-artifact@v4
-      with:
-        name: failure-screenshots
-        path: "*.png"
-        if-no-files-found: ignore
-        retention-days: 7
+      - name: Run renew script
+        env:
+          KATABUMP_EMAIL: ${{ secrets.KATABUMP_EMAIL }}
+          KATABUMP_PASSWORD: ${{ secrets.KATABUMP_PASSWORD }}
+          USERS_JSON: ${{ secrets.USERS_JSON }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: python app.py
 
-    - name: 🧹 清理旧的工作流运行记录
-      if: always()
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        runs=$(gh run list --workflow="${{ github.workflow }}" --limit=100 --json databaseId --jq '.[].databaseId')
-        count=0
-        for run_id in $runs; do
-          count=$((count + 1))
-          if [ $count -gt 1 ]; then
-            echo "删除运行记录: $run_id"
-            gh run delete $run_id || true
+      - name: Clean up proxy processes
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Process sing-box, chromedriver, chrome -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+          Remove-Item -Force -ErrorAction SilentlyContinue `
+            sing-box.exe, sing-box-config.json, sing-box.log, sing-box.err, *.zip
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue `
+            sing-box-*-windows-amd64
+
+      - name: Keepalive timestamp (avoid 60-day schedule disable)
+        if: always()
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S' > time.txt
+          git add time.txt
+          if git diff --cached --quiet; then
+            echo "No need to commit"
+          else
+            git commit -m "Auto update run time $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
+            git push origin HEAD:${{ github.ref_name }}
           fi
-        done
+
+      - name: Prune old workflow runs
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs=$(gh run list --workflow="${{ github.workflow }}" --limit=100 --json databaseId --jq '.[].databaseId')
+          count=0
+          for run_id in $runs; do
+            count=$((count + 1))
+            if [ $count -gt 1 ]; then
+              echo "Deleting run: $run_id"
+              gh run delete "$run_id" || true
+            fi
+          done
